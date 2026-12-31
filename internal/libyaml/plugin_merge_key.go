@@ -231,9 +231,25 @@ func (c *Constructor) checkMergeKey(value any, n *Node) {
 	_ = map[any]bool{}[value]
 }
 
+const (
+	// maxComparedKeys is how many keys a mapping may have for each to be
+	// compared with every other. That needs no memory, but the comparisons
+	// grow with the square of the keys: 100,000 of them, in a megabyte, took
+	// half a minute.
+	maxComparedKeys = 32
+
+	// maxRepeatedKeyErrors is how many errors there are before a mapping
+	// gives no more than one for its keys. With one for every pair of them, a
+	// megabyte of small mappings came to gigabytes of errors.
+	maxRepeatedKeyErrors = 1000
+)
+
 func (c *Constructor) checkMappingKeys(n *Node) bool {
 	if !c.UniqueKeys && c.mergeConfig.Multiple != "error" {
 		return true
+	}
+	if len(n.Content) > 2*maxComparedKeys {
+		return c.checkManyMappingKeys(n)
 	}
 	nerrs := len(c.TypeErrors)
 	for i := 0; i < len(n.Content); i += 2 {
@@ -247,13 +263,69 @@ func (c *Constructor) checkMappingKeys(n *Node) bool {
 			if !c.UniqueKeys && !(merges && c.mergeConfig.Multiple == "error") {
 				continue
 			}
-			if ni.Kind == nj.Kind && ni.Value == nj.Value {
-				c.TypeErrors = append(c.TypeErrors, c.formatConstructorError(
-					fmt.Errorf("mapping key %#v already defined at line %d", nj.Value, ni.Line),
-					Mark{Line: nj.Line, Column: nj.Column},
-				))
+			if ni.Kind == nj.Kind && ni.Value == nj.Value && !c.repeatedKey(ni, nj) {
+				return false
 			}
 		}
 	}
 	return len(c.TypeErrors) == nerrs
+}
+
+// checkManyMappingKeys is checkMappingKeys for a mapping with many keys. It
+// looks each key up instead, and reports one that is defined again and again
+// against its first definition only.
+func (c *Constructor) checkManyMappingKeys(n *Node) bool {
+	type mappingKey struct {
+		kind  Kind
+		value string
+	}
+	unique := func(key *Node) bool {
+		return c.UniqueKeys || !c.mergeConfig.Disable && isMerge(key)
+	}
+	seen, repeated := make(map[mappingKey]struct{}, len(n.Content)/2), false
+	for i := 0; i < len(n.Content) && !repeated; i += 2 {
+		if key := n.Content[i]; unique(key) {
+			at := mappingKey{key.Kind, key.Value}
+			_, repeated = seen[at]
+			seen[at] = struct{}{}
+		}
+	}
+	if !repeated {
+		return true
+	}
+	places := make(map[mappingKey][]*Node, len(n.Content)/2)
+	for i := 0; i < len(n.Content); i += 2 {
+		if key := n.Content[i]; unique(key) {
+			at := mappingKey{key.Kind, key.Value}
+			places[at] = append(places[at], key)
+		}
+	}
+	nerrs := len(c.TypeErrors)
+	for i := 0; i < len(n.Content); i += 2 {
+		ni := n.Content[i]
+		same := places[mappingKey{ni.Kind, ni.Value}]
+		if len(same) < 2 || same[0] != ni {
+			continue
+		}
+		merge := !c.mergeConfig.Disable && isMerge(ni)
+		for _, nj := range same[1:] {
+			if merge && isMerge(nj) && c.mergeConfig.Multiple == "combine" {
+				continue
+			}
+			if !c.repeatedKey(ni, nj) {
+				return false
+			}
+		}
+	}
+	return len(c.TypeErrors) == nerrs
+}
+
+// repeatedKey reports a key that is defined again, and returns whether its
+// mapping may give more errors.
+func (c *Constructor) repeatedKey(first, again *Node) bool {
+	c.TypeErrors = append(c.TypeErrors, c.formatConstructorError(
+		fmt.Errorf("mapping key %#v already defined at line %d", again.Value, first.Line),
+		Mark{Line: again.Line, Column: again.Column},
+	))
+	return len(c.TypeErrors) < maxRepeatedKeyErrors
 }
